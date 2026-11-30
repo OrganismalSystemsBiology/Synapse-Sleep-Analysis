@@ -105,31 +105,7 @@ Population activity is summarized with the coefficient of variation (CV) of the 
 
 `representative_network_and_sweeps.ipynb`, `tau_rec_sweep.py`, `fixed_alpha_ais_vary_U.py` and `san_network_figures.ipynb` read their parameter sets from `parameters/`, so they run without repeating the random searches. Only `hit_oscillation_fraction_map.py` and `pca_of_search_hits.ipynb` need the output of a random search (`lif_random_search.py`).
 
-### Requirements and usage
 
-Python with numpy, scipy, matplotlib, pandas and Jupyter; scikit-learn for `pca_of_search_hits.ipynb` and networkx for the network graph in `san_network_figures.ipynb`. `requirements.txt` lists the package versions. No GPU is needed.
-
-Run each script from its own folder and open each notebook with its folder as the working directory; results are written to `outputs/` next to the code. Each file starts with a description of the model, inputs and outputs, and `python <script>.py --help` lists the options.
-
-```bash
-cd 02_Simulation/01_mean_field
-python mean_field_with_success_factor.py
-jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=7200 mean_field_model.ipynb
-
-cd ../02_lif_network
-python minimum_coincident_input.py
-python tau_rec_sweep.py --n_jobs 7
-python lif_random_search.py --network e_only --seed 1   # random search (several weeks on 15 cores)
-python hit_oscillation_fraction_map.py simulate         # U × w grid of every hit (several weeks on 15 cores)
-python hit_oscillation_fraction_map.py plot
-
-cd ../03_lif_ais_eif_network
-python fixed_alpha_ais_vary_U.py
-```
-
-Apart from the random searches and `hit_oscillation_fraction_map.py simulate`, every script and notebook runs in seconds to minutes; the longest are `mean_field_model.ipynb` (20–25 min with 10 processes) and `san_network_figures.ipynb` (15–20 min with 3 processes). The two SAN searches ran for 48 h and 72 h on 15 cores.
-
----
 
 ## NREM_similarity
 
