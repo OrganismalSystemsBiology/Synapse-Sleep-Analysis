@@ -1,0 +1,9 @@
+# Python 3.8 or later. Versions used to run and verify this code:
+numpy==1.22.3
+scipy==1.8.0
+matplotlib==3.7.5
+pandas==1.5.3
+scikit-learn==1.1.2   # pca_of_search_hits.ipynb only
+networkx==2.8.6       # network graph in san_network_figures.ipynb only
+# To run the notebooks:
+jupyter

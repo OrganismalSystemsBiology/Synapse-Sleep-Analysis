@@ -67,20 +67,69 @@ Per-synapse and per-vesicle values are exported as CSV/JSON (`SD-vs-nonSD/`, `WT
 
 ## Simulation
 
+Python code for the mean-field model, the network simulations and the parameter searches, and the representative parameter sets. Paths below are relative to `02_Simulation/`.
+
 ### Model overview
 
 All network models use Tsodyks–Markram-type short-term synaptic depression: each presynaptic spike releases a fraction **U** (release probability) of the available vesicle resource **r**, which recovers with time constant **τ<sub>rec</sub>**; the released amount is scaled by the postsynaptic weight **w**. 
 
 | Model | Description | Code |
 |---|---|---|
-| Mean-field | Three-variable (s, r, f) population model; static transfer function from the Siegert formula for a noisy LIF neuron; 4th-order Runge–Kutta, 15 s, dt = 1 ms | `mean-field.ipynb`|
-| LIF network (E only) | 80 excitatory conductance-based LIF neurons, Erdős–Rényi connectivity (p = 0.2), external Poisson input and Ornstein–Uhlenbeck background conductances; forward Euler, dt = 0.1 ms, 11.5 s (analysis window 1.5–11.5 s) | `random_search_sync_to_desync_Eonly.py`|
-| LIF network (E–I) | 64 excitatory + 16 inhibitory LIF neurons (p<sub>EE</sub> = 0.2, p<sub>EI</sub> = 0.4, p<sub>IE</sub> = 0.5, p<sub>II</sub> = 0.5), STD at both excitatory and inhibitory synapses | `random_search_sync_to_desync.py` |
-| AIS-augmented LIF | E-only LIF network with an exponential integrate-and-fire (EIF) term scaled by the AIS spike-initiation excitability α<sub>AIS</sub> | `random_search_AIS_EIF_STD_sync_to_desync.py`|
-| Hodgkin–Huxley-based network | 64 E + 16 I simplified averaged-neuron (SAN) model neurons (leak, delayed-rectifier K⁺, Ca²⁺, Ca²⁺-dependent K⁺, persistent Na⁺) with AMPAR/GABAR synapses, vesicle-resource STD and OU noise | `anmodel/`, `an_sws_san_net_analysis.ipynb` |
+| Mean-field | Three-variable (s, r, f) population model; static transfer function from the Siegert formula for a noisy LIF neuron; 4th-order Runge–Kutta, 15 s, dt = 1 ms | `01_mean_field/mean_field_model.ipynb`, `01_mean_field/mean_field_with_success_factor.py` |
+| LIF network (E only) | 80 excitatory conductance-based LIF neurons, Erdős–Rényi connectivity (p = 0.2), external Poisson input and Ornstein–Uhlenbeck background conductances; forward Euler, dt = 0.1 ms, 11.5 s (analysis window 1.5–11.5 s) | `02_lif_network/lif_random_search.py --network e_only` |
+| LIF network (E–I) | 64 excitatory + 16 inhibitory LIF neurons (p<sub>EE</sub> = 0.2, p<sub>EI</sub> = 0.4, p<sub>IE</sub> = 0.5, p<sub>II</sub> = 0.5), STD at both excitatory and inhibitory synapses | `02_lif_network/lif_random_search.py --network e_i` |
+| AIS-augmented LIF | E-only LIF network with an exponential integrate-and-fire (EIF) term scaled by the AIS spike-initiation excitability α<sub>AIS</sub> | `03_lif_ais_eif_network/lif_ais_eif_random_search.py` |
+| Hodgkin–Huxley-based network | 64 E + 16 I simplified averaged-neuron (SAN) model neurons (leak, delayed-rectifier K⁺, Ca²⁺, Ca²⁺-dependent K⁺, persistent Na⁺) with AMPAR/GABAR synapses, vesicle-resource STD and OU noise | `04_san_network/anmodel/`, `04_san_network/san_network_figures.ipynb` |
 
 Population activity is summarized with the coefficient of variation (CV) of the population spike count in 50-ms windows (compared with the Poisson expectation CV<sub>0</sub>), the mean zero-lag pairwise Pearson correlation of 5-ms binned spike trains, population-burst statistics and the maximum firing rate in 100-ms sliding windows.
 
+### Files
+
+| Code | Content |
+|---|---|
+| `01_mean_field/mean_field_model.ipynb` | Oscillation frequency over the U × w plane; f(t), r(t) and (r, f) phase planes of the Standard, Low U and Low w conditions; cycle-wise firing-rate statistics versus U or w |
+| `01_mean_field/mean_field_with_success_factor.py` | Mean-field model with a spike-initiation success factor *a*: (U, a) frequency map (`map`) and f(t), r(t) of the Standard, Low U and Low a conditions (`traces`) |
+| `02_lif_network/lif_random_search.py` | Random parameter search of the E-only (`--network e_only`) and E–I (`--network e_i`) networks; keeps the parameter sets ("hits") whose network changes from synchronous firing at low U<sub>E</sub> to desynchronous firing at high U<sub>E</sub> |
+| `02_lif_network/hit_oscillation_fraction_map.py` | `simulate`: every E-only hit on a 50 × 50 grid of U and w; `plot`: fraction of hits whose population rate oscillates at 0.1–4 Hz |
+| `02_lif_network/pca_of_search_hits.ipynb` | PCA and pairwise distributions of the hit parameter sets of the E-only and E–I searches |
+| `02_lif_network/representative_network_and_sweeps.ipynb` | Representative E-only network in the Standard, Low U and Low w conditions (raster, population rate, vesicle resource, time-resolved spike correlation) and U and w sweeps |
+| `02_lif_network/minimum_coincident_input.py` | Minimum number of coincident presynaptic spikes that bring a single LIF neuron to threshold, over U and w |
+| `02_lif_network/tau_rec_sweep.py` | Representative E-only network at U = 0.04 with τ<sub>rec</sub> = 400–2800 ms: raster, population rate, vesicle resource and burst-to-burst interval |
+| `03_lif_ais_eif_network/lif_ais_eif_random_search.py` | Random search over α<sub>AIS</sub> = 0.05–0.9 (synchronous at low and desynchronous at high α<sub>AIS</sub>); one of its hits is the representative parameter set |
+| `03_lif_ais_eif_network/fixed_alpha_ais_vary_U.py` | Raster, population rate and vesicle resource of the representative parameter set in the Standard, Low U and Low α<sub>AIS</sub> conditions |
+| `04_san_network/san_single_neuron_search.py` | Step 1 of the SAN search: single-neuron parameter sets with slow-wave-sleep-like burst firing |
+| `04_san_network/san_network_search.py` | Step 2: synaptic and noise parameters with which the network switches from synchronized to desynchronized firing as U increases; one of its hits is the representative network |
+| `04_san_network/san_network_figures.ipynb` | Network graph; raster, population rate, vesicle resource and V<sub>m</sub> in the Standard, Low U<sub>E</sub> and Low g<sub>AMPA</sub> conditions; metrics versus U and g<sub>AMPA</sub> |
+| `04_san_network/anmodel/` | SAN neuron and network model, metrics, searches and plotting functions used by the three files above |
+| `parameters/` | Representative parameter sets: `lif_e_only_representative_sample000145.json` (LIF, E only), `lif_ais_eif_representative_sample000580.json` (AIS-augmented LIF) and `san_network_representative.json` (SAN) |
+
+`representative_network_and_sweeps.ipynb`, `tau_rec_sweep.py`, `fixed_alpha_ais_vary_U.py` and `san_network_figures.ipynb` read their parameter sets from `parameters/`, so they run without repeating the random searches. Only `hit_oscillation_fraction_map.py` and `pca_of_search_hits.ipynb` need the output of a random search (`lif_random_search.py`).
+
+### Requirements and usage
+
+Python with numpy, scipy, matplotlib, pandas and Jupyter; scikit-learn for `pca_of_search_hits.ipynb` and networkx for the network graph in `san_network_figures.ipynb`. `requirements.txt` lists the package versions. No GPU is needed.
+
+Run each script from its own folder and open each notebook with its folder as the working directory; results are written to `outputs/` next to the code. Each file starts with a description of the model, inputs and outputs, and `python <script>.py --help` lists the options.
+
+```bash
+cd 02_Simulation/01_mean_field
+python mean_field_with_success_factor.py
+jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=7200 mean_field_model.ipynb
+
+cd ../02_lif_network
+python minimum_coincident_input.py
+python tau_rec_sweep.py --n_jobs 7
+python lif_random_search.py --network e_only --seed 1   # random search (several weeks on 15 cores)
+python hit_oscillation_fraction_map.py simulate         # U × w grid of every hit (several weeks on 15 cores)
+python hit_oscillation_fraction_map.py plot
+
+cd ../03_lif_ais_eif_network
+python fixed_alpha_ais_vary_U.py
+```
+
+Apart from the random searches and `hit_oscillation_fraction_map.py simulate`, every script and notebook runs in seconds to minutes; the longest are `mean_field_model.ipynb` (20–25 min with 10 processes) and `san_network_figures.ipynb` (15–20 min with 3 processes). The two SAN searches ran for 48 h and 72 h on 15 cores.
+
+---
 
 ## NREM_similarity
 

@@ -1,76 +1,137 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""
+Random parameter search in the excitatory-only LIF network with an effective
+axon-initial-segment (AIS) spike-initiation term (EIF) and short-term synaptic
+depression.
+
+For every randomly sampled parameter set the network is simulated for seven values of
+the AIS spike-initiation scaling alpha_AIS (the success factor "a" of the mean-field model
+in ../01_mean_field/mean_field_with_success_factor.py):
+    alpha_AIS = 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9
+A parameter set is a "hit" when, as alpha_AIS increases, the population spike-count CV
+decreases monotonically over a contiguous segment that contains a synchronous point
+followed by a desynchronous point (criteria below). The representative parameter set
+(sample 580 of master seed 1, ../parameters/lif_ais_eif_representative_sample000580.json)
+is one of these hits.
+
+Network model
+-------------
+* N = 80 excitatory LIF neurons, recurrent E->E connections with probability 0.2
+  (no autapses). The connectivity is the same for every parameter set
+  (numpy default_rng(3)).
+* Membrane (dt = 0.1 ms, 11.5 s):
+      dV/dt = (E_L - V)/tau_m + I_syn
+              + alpha_AIS * (DeltaT_AIS/tau_m) * exp((V - VT_AIS)/DeltaT_AIS)
+  E_L = V_reset = -65 mV, tau_m = 20 ms, refractory period 2 ms, VT_AIS = -55 mV,
+  DeltaT_AIS = 2 mV, spike cut-off -30 mV. The exponent is clipped to [-50, 20].
+  alpha_AIS is a phenomenological scaling of the effective excitability of spike
+  initiation at the AIS (not an explicit soma-AIS two-compartment model).
+* Recurrent synapses: conductance-based (E_E = 0 mV, tau_s = 3 ms), Tsodyks-Markram
+  short-term depression without facilitation, deterministic release:
+      on a presynaptic spike (arriving after a one-step delay):
+          s += U * r ;  r <- r * (1 - U)
+      between spikes:  dr/dt = (1 - r)/tau_rec_E,  ds/dt = -s/tau_s.
+  Synaptic conductance g_E = g_E_base * (N0 - 1)/(N - 1) with N0 = N = 80.
+* External Poisson input (rate ext_rate per neuron) injected as an excitatory
+  conductance pulse g_E * 0.5 * U * (E_E - V).
+* Background conductances: independent Ornstein-Uhlenbeck processes per neuron,
+  excitatory (tau 5 ms, E = 0 mV) and inhibitory (tau 10 ms, E = -70 mV), both with
+  mean bg_mu and standard deviation bg_std, initialised from the stationary
+  distribution and clipped at zero.
+* Noise: one random stream per parameter set (seed derived from the master seed and the
+  parameter values); the same stream is reused for every alpha_AIS value
+  ("common random numbers", COMMON_NOISE_ACROSS_AIS = True).
+
+Sampled parameters (300,000 sets per master seed; uniform unless stated)
+------------------------------------------------------------------------
+g_E_base 0.05-4.0, tau_rec_E 200-5000 ms, U_E 0.01-0.70 (log-uniform),
+ext_rate 0.5-25 Hz, bg_mu 0.0002-0.03, bg_std uniform in
+[min(0.0001, s_max), s_max] with s_max = min(0.03, 20 * bg_mu).
+
+Metrics (analysis window 1.5-11.5 s) and hit criteria
+-----------------------------------------------------
+* CV: coefficient of variation of the population spike count in 50-ms windows
+  (50-ms step). CV0 = 1/sqrt(N * rate * 0.05 s) (independent Poisson reference).
+* sync_corr: mean pairwise zero-lag Pearson correlation of binary spike trains in
+  5-ms bins.
+* synchronous ("hi_hit"):    CV >= 1.8 * CV0 and sync_corr >= 0.15
+  desynchronous ("lo_hit"):  CV <= 1.3 * CV0 and sync_corr <= 0.05
+  valid point: finite CV, CV0, sync_corr and rate >= 0.1 Hz.
+* hit: a contiguous alpha_AIS segment of valid points in which CV decreases by at least
+  0.01 at every step, containing a synchronous point followed (at larger alpha_AIS) by a
+  desynchronous point; the segment with the largest CV drop is reported.
+* Also recorded (not used for the hit decision): oscillation frequency of the 5-ms
+  population rate, mean firing rate, maximum 100-ms population rate, mean burst
+  duration and within-burst firing frequency.
+
+Outputs (default: ./outputs/random_search_ais_eif/seed_<seed>/)
+--------------------------------------------------------------
+csv/<sample prefix>_cc.csv        metrics for every alpha_AIS value
+csv/<sample prefix>_meta.json     status, parameters and hit summary
+pdf/<sample prefix>_raster.pdf    raster plot for every alpha_AIS value
+hits/sample<id>/                  copies of the CSV/PDF and condition.json for hits
+all_samples_summary.csv, hits_summary.csv
+(When --sample-ids is given, the summaries are written as *_subset.csv.)
+
+Usage
+-----
+    python3 lif_ais_eif_random_search.py 1                   # full search, master seed 1
+    python3 lif_ais_eif_random_search.py 1 --sample-ids 580  # re-run the representative sample
+    python3 lif_ais_eif_random_search.py 1 --n-samples 1000 --n-proc 8
+
+The published search used master seed 1 and 15 processes.
+Runtime: about 3 min per parameter set on one CPU core (7 simulations of 11.5 s);
+--sample-ids re-runs individual parameter sets.
+Dependencies: numpy, scipy, pandas, matplotlib (tested with Python 3.8, numpy 1.22,
+scipy 1.8, pandas 1.5, matplotlib 3.7).
+"""
 
 from __future__ import annotations
 
-import os, sys
+import argparse
 import json
+import os
 import shutil
 import traceback
 import warnings
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
+from functools import partial
+from multiprocessing import get_context
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
-
-import numpy as np
-import pandas as pd
-from scipy.signal import welch, find_peaks, peak_widths
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
+
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
+from scipy.signal import find_peaks, peak_widths, welch  # noqa: E402
 
-from multiprocessing import get_context
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_OUT_DIR = SCRIPT_DIR / "outputs" / "random_search_ais_eif"
 
-# python3 random_search_AIS_EIF_STD_sync_to_desync_Eonly_N80.py 50000
 # ============================================================
-# 基本設定
+# Network and simulation settings
 # ============================================================
-args = sys.argv
-SEED = int(args[1])#20000
-print("seed:", SEED)
+N = 80  # excitatory neurons only
+N0 = 80  # reference size for the conductance scaling (N0 - 1)/(N - 1)
 
-# Model:
-#   E-only N=80 recurrent network
-#   Tsodyks-Markram-style STD (r, u, s; tau_fac_E=0 -> depression only)
-#   conductance-based external/background drive
-#   OU excitatory + inhibitory background conductance
-#   effective AIS spike initiation represented by an EIF exponential term
-# Search target:
-#   increasing alpha_AIS -> CV monotonically decreases over a contiguous segment,
-#   with at least one synchronous point and a later desynchronous point according
-#   to the same CV0 + sync_corr criteria as the source script.
-
-# 興奮性ニューロンのみ
-N = 80
-
-# シミュレーション長
 T_ms = 11500.0
 dt = 0.1
 T_steps = int(round(T_ms / dt))
 
-# 解析窓（CV と CV0, sync_corr の評価窓）
+# Analysis window for CV, CV0 and sync_corr
 t_start_ms = 1500.0
 t_end_ms = T_ms
-cv_w = 50.0
-moving = 50.0
+cv_w = 50.0  # CV window (ms)
+moving = 50.0  # CV window step (ms)
 
-# 再帰結合確率（E→Eのみ）
-p_conn = 0.20
+p_conn = 0.20  # recurrent E->E connection probability
+NETWORK_SEED = 3  # the connectivity is identical for all parameter sets
 
-# ============================================================
-# EIF / effective AIS spike-initiation model
-# ============================================================
-# Base membrane:
-#   dV/dt = (EL - V)/tau_m + I_syn
-#            + alpha_AIS * (DeltaT_AIS/tau_m)
-#              * exp((V - VT_AIS)/DeltaT_AIS)
-#
-# alpha_AIS は「effective AIS spike-initiation excitability」の
-# phenomenological scaling parameter として使う。
-# これは explicit soma-AIS two-compartment model ではなく、
-# AIS Na+ spike initiation を EIF exponential term で有効近似するモデル。
+# Membrane and effective AIS spike initiation (EIF term)
 EL = -65.0
 Vreset = -65.0
 tau_m = 20.0
@@ -80,95 +141,58 @@ VT_AIS = -55.0
 DeltaT_AIS = 2.0
 Vspike_cutoff = -30.0
 
-# exp overflow / 1-step overshoot 回避
+# Clip the exponent to avoid overflow / one-step overshoot
 EIF_EXP_CLIP_MIN = -50.0
 EIF_EXP_CLIP_MAX = 20.0
 
-# AIS excitability sweep（昇順）
+# AIS excitability sweep (ascending)
 ALPHA_AIS_VALUES = [0.05, 0.10, 0.20, 0.3, 0.50, 0.7, 0.9]
-#[0.10, 0.20, 0.35, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00]
 
-# AIS sweep間で external Poisson / OU noise の random stream を揃える。
-# STOCHASTIC_RELEASE=False の現設定では common random numbers として機能する。
+# Reuse the same external-Poisson / OU noise stream for every alpha_AIS value
 COMMON_NOISE_ACROSS_AIS = True
 
-# 興奮性シナプス / STD
-tau_fac_E = 0.0
+# Excitatory synapses (depression only: no facilitation, deterministic release)
 tau_s_E = 3.0
 Erev_E = 0.0
 
-# 背景抑制性 conductance の reversal
+# Reversal potential of the inhibitory background conductance
 Erev_I_bg = -70.0
 
-# スケーリング基準
-N0 = 80
-
-# release
-STOCHASTIC_RELEASE = False
-N_RELEASE_SITES = 2
-QUANTAL_ALPHA = 1.0
-
-# 背景 conductance の強度スケール
-# 完全に「外部抑制もなし」にしたい場合は BG_INH_SCALE = 0.0 にする
+# Scaling of the background conductances
 BG_EXC_SCALE = 1.0
 BG_INH_SCALE = 1.0
 
-# 出力先
-base_fol = "random_search_AIS_EIF_STD_syncorr2/"
-os.makedirs(os.getcwd() + "/" + base_fol, exist_ok=True)
-OUT_ROOT = Path(base_fol + f"seed_{SEED}")
-CSV_DIR = OUT_ROOT / "csv"
-PDF_DIR = OUT_ROOT / "pdf"
-HIT_DIR = OUT_ROOT / "hits"
-OUT_ROOT.mkdir(parents=True, exist_ok=True)
-CSV_DIR.mkdir(parents=True, exist_ok=True)
-PDF_DIR.mkdir(parents=True, exist_ok=True)
-HIT_DIR.mkdir(parents=True, exist_ok=True)
-
 
 # ============================================================
-# ランダムサーチ設定
+# Search configuration
 # ============================================================
-
-@dataclass(frozen=True)
-class RandomSearchConfig:
-    n_samples: int = 100000
-    master_seed: int = SEED + 12345
-    n_proc: int = 60
-    chunksize: int = 1
-    start_method: str = "fork"   # Linuxなら fork が速い。安全重視なら spawn
-    overwrite: bool = False
-
-
 @dataclass(frozen=True)
 class ParamRange:
-    g_E_min: float = 0.05  
-    g_E_max: float = 4.0   #1.0
+    g_E_min: float = 0.05
+    g_E_max: float = 4.0
 
     tau_rec_E_min: float = 200.0
-    tau_rec_E_max: float = 5000.0   #2000
+    tau_rec_E_max: float = 5000.0
 
-    # STD utilization U: conditionごとに固定し、AIS excitabilityをsweepする
+    # U is fixed within a parameter set (alpha_AIS is swept) and sampled across sets
     U_E_min: float = 0.01
     U_E_max: float = 0.70
 
     ext_rate_min: float = 0.5
     ext_rate_max: float = 25.0
 
-    bg_mu_min: float = 0.0002  #0.0002
-    bg_mu_max: float = 0.03   #0.01
+    bg_mu_min: float = 0.0002
+    bg_mu_max: float = 0.03
 
     bg_std_min: float = 0.0001
-    bg_std_max: float = 0.03  #0.005
+    bg_std_max: float = 0.03
 
     max_std_to_mu_ratio: float = 20.0
 
 
 # ============================================================
-# hit 判定設定（CV0 + sync_corr 併用）
-# ※ 同期/脱同期判定は CV と sync_corr の両方で行う
+# Hit criteria (CV relative to CV0 AND sync_corr)
 # ============================================================
-
 @dataclass(frozen=True)
 class HitCriterion:
     indicator: str = "cv"
@@ -183,11 +207,11 @@ class HitCriterion:
     hi_hit_indicator: str = "hi_hit"
     lo_hit_indicator: str = "lo_hit"
 
-    # 動的CV閾値: CV0 = 1/sqrt(N * rate_hz * (cv_w_ms/1000))
+    # Dynamic CV thresholds: CV0 = 1/sqrt(N * rate_hz * (cv_w_ms/1000))
     sync_factor: float = 1.8
     desync_factor: float = 1.3
 
-    # 固定 sync_corr 閾値
+    # Fixed sync_corr thresholds
     sync_corr_hi: float = 0.15
     sync_corr_lo: float = 0.05
 
@@ -198,34 +222,44 @@ class HitCriterion:
 
 HIT_CFG = HitCriterion()
 
-# sync_corr 計算設定
+# sync_corr settings
 SYNC_BIN_MS = 5.0
 SYNC_BINARY = True
-SYNC_ON_POPULATION = "E"   # E-only network なので実質 ALL と同じ
+SYNC_ON_POPULATION = "E"  # E-only network: identical to using all neurons
 
 
 # ============================================================
-# 背景 OU 設定
+# Background Ornstein-Uhlenbeck conductances
 # ============================================================
-
 @dataclass(frozen=True)
 class BGConductanceOUConfig:
-    enabled: bool = True
     tau_ge_ms: float = 5.0
     tau_gi_ms: float = 10.0
-    rho_shared_ge: float = 0.0
-    rho_shared_gi: float = 0.0
-    clip_nonnegative: bool = True
-    init_from_stationary: bool = True
+    # Fixed choices used throughout: stationary initial values, conductances clipped at
+    # zero, no noise component shared across neurons.
 
 
 BG_OU_CFG = BGConductanceOUConfig()
 
+# Oscillation-frequency detection ("very_loose" profile of the original search code).
+# The frequency is recorded but NOT used for the hit decision.
+OSC_DETECTION_CFG = dict(
+    last_seconds=10.0,
+    min_peaks=2,
+    amp_thr_abs=0.10,
+    amp_thr_rel=0.02,
+    snr_db_thr=-8.0,
+    fmin=0.1,
+    fmax=80.0,
+    q_min=0.0,
+    acf_peak_thr=0.03,
+    smooth_ms=50.0,
+)
+
 
 # ============================================================
-# 条件データクラス
+# Parameter sets
 # ============================================================
-
 @dataclass(frozen=True)
 class Cond:
     sample_id: int
@@ -237,11 +271,20 @@ class Cond:
     bg_std: float
 
 
-# ============================================================
-# Utility
-# ============================================================
+@dataclass(frozen=True)
+class RunContext:
+    """Per-run settings passed to the worker processes."""
 
-def _seed_from_cond(cond: Cond, base_seed: int = SEED) -> int:
+    seed: int
+    csv_dir: Path
+    pdf_dir: Path
+    hit_dir: Path
+    overwrite: bool
+
+
+def _seed_from_cond(cond: Cond, base_seed: int) -> int:
+    """Deterministic 32-bit noise seed from the master seed and the parameter values."""
+
     def q(x: float, scale: int) -> int:
         return int(round(float(x) * scale))
 
@@ -261,11 +304,12 @@ def _seed_from_cond(cond: Cond, base_seed: int = SEED) -> int:
     return int(x)
 
 
-def sample_random_conditions(cfg: RandomSearchConfig, pr: ParamRange) -> List[Cond]:
-    rng = np.random.default_rng(cfg.master_seed)
+def sample_random_conditions(master_seed: int, n_samples: int, pr: ParamRange) -> List[Cond]:
+    """Draw the random parameter sets (the draw order defines the sample ids)."""
+    rng = np.random.default_rng(master_seed)
     conds: List[Cond] = []
 
-    for sample_id in range(cfg.n_samples):
+    for sample_id in range(n_samples):
         mu = float(rng.uniform(pr.bg_mu_min, pr.bg_mu_max))
         std_hi = min(pr.bg_std_max, pr.max_std_to_mu_ratio * mu)
         std_lo = min(pr.bg_std_min, std_hi)
@@ -276,7 +320,7 @@ def sample_random_conditions(cfg: RandomSearchConfig, pr: ParamRange) -> List[Co
         else:
             std = float(rng.uniform(std_lo, std_hi))
 
-        # Uは低値域も十分探索するため log-uniform sampling
+        # Log-uniform sampling of U to cover the low-U range
         logU = rng.uniform(np.log(pr.U_E_min), np.log(pr.U_E_max))
         U_E = float(np.exp(logU))
 
@@ -308,8 +352,6 @@ def _sample_prefix(cond: Cond) -> str:
 
 
 def _bg_ou_file_tag(cfg: BGConductanceOUConfig) -> str:
-    if not cfg.enabled:
-        return "bgOUoff"
     return f"bgOU_tau{cfg.tau_ge_ms:.1f}-{cfg.tau_gi_ms:.1f}"
 
 
@@ -348,10 +390,10 @@ def _moving_average(x: np.ndarray, win: int) -> np.ndarray:
 
 
 # ============================================================
-# 解析関数
+# Analysis functions
 # ============================================================
-
 def spike_times_to_binary(spike_times, T_ms=3000.0, dt_ms=0.1, dtype=np.uint8):
+    """Convert spike-time lists (ms) into a binary neuron x time-step matrix."""
     Nn = len(spike_times)
     n_bins = int(np.floor(T_ms / dt_ms))
     out = np.zeros((Nn, n_bins), dtype=dtype)
@@ -380,9 +422,7 @@ def evaluate_population_cv_from_spts(
     cv_w_ms: float,
     moving_ms: float,
 ) -> Tuple[float, float]:
-    """
-    集団の「窓内総スパイク数CV」と 1ニューロンあたり平均発火率[Hz] を返す。
-    """
+    """CV of the windowed population spike count and the mean rate per neuron (Hz)."""
     spts = np.asarray(spts)
     if spts.ndim != 2:
         raise ValueError("spts must be 2D (N,T)")
@@ -424,11 +464,7 @@ def evaluate_population_cv_from_spts(
 
 
 def cv0_from_rate(rate_hz: float, N_sel: int, cv_w_ms: float) -> float:
-    """
-    非同期独立ポアソン近似:
-    CV0 = 1 / sqrt(lambda)
-    lambda = N_sel * rate_hz * (cv_w_ms / 1000)
-    """
+    """CV expected for independent Poisson neurons: 1/sqrt(N_sel * rate_hz * cv_w_ms/1000)."""
     lam = float(N_sel) * float(rate_hz) * (float(cv_w_ms) / 1000.0)
     if not np.isfinite(lam) or lam <= 0.0:
         return np.nan
@@ -443,11 +479,9 @@ def build_binned_spike_matrix(
     bin_ms=5.0,
     binary=True,
 ):
-    """
-    指定した neuron 群のスパイク列を bin 化して行列化する
-    rows   : neurons
-    cols   : time bins
-    values : binary=True なら 0/1, False なら spike count
+    """Bin the spike trains of the selected neurons (rows: neurons, columns: bins).
+
+    Values are 0/1 when binary=True, spike counts otherwise.
     """
     neuron_indices = np.asarray(neuron_indices, dtype=int)
 
@@ -482,16 +516,16 @@ def build_binned_spike_matrix(
 
 
 def mean_pairwise_zero_lag_corr(X):
-    """
-    行列 X (neurons x bins) について、
-    ニューロン間のゼロラグ Pearson 相関の平均を返す
+    """Mean zero-lag Pearson correlation over all neuron pairs of X (neurons x bins).
+
+    Neurons with a constant row (e.g. no spikes) are excluded. Returns
+    (mean correlation, number of neurons used).
     """
     X = np.asarray(X, dtype=float)
 
     if X.ndim != 2 or X.shape[0] < 2 or X.shape[1] < 2:
         return np.nan, 0
 
-    # 全binで一定値の neuron（全0など）は相関が定義できないので除外
     keep = np.std(X, axis=1) > 0
     Xk = X[keep]
 
@@ -506,8 +540,6 @@ def mean_pairwise_zero_lag_corr(X):
     return float(np.nanmean(C[iu])), int(Xk.shape[0])
 
 
-
-
 def detect_bursts(
     spikes,
     dt_ms=0.1,
@@ -517,6 +549,9 @@ def detect_bursts(
     merge_adjacent=True,
     max_duration_ms=250.0,
 ):
+    """Burst intervals [start_ms, end_ms] where the population spike count in a sliding
+    window exceeds ``threshold``; overlapping windows are merged and bursts longer than
+    ``max_duration_ms`` are discarded."""
     spikes = np.asarray(spikes, dtype=np.uint8)
     if spikes.ndim != 2:
         raise ValueError("spikes must be 2D (N,T).")
@@ -553,6 +588,7 @@ def detect_bursts(
 
 
 def burst_dur_freq(bursts, spts, dt_ms):
+    """Mean burst duration (ms) and mean within-burst firing frequency (Hz per active neuron)."""
     if bursts is None or len(bursts) == 0:
         return 0.0, 0.0
 
@@ -602,6 +638,7 @@ def pop_total_rate_and_max(
     t_start_ms=0.0,
     t_end_ms=None,
 ):
+    """Total population rate in a sliding window and its maximum (spikes/s, all neurons)."""
     spts = _as_neuron_time(spts, Nn)
     _, Tn = spts.shape
 
@@ -645,6 +682,7 @@ def population_rate_hz_from_spts(
     bin_ms: float = 5.0,
     smooth_ms: float = 0.0,
 ):
+    """Population firing rate per neuron (Hz) in non-overlapping bins; time in seconds."""
     sptsNT = _as_neuron_time(spts, Nn).astype(np.float32)
 
     bin_steps = max(int(round(bin_ms / dt_ms)), 1)
@@ -679,6 +717,7 @@ def estimate_freq_from_time_peaks(
     fmax: float,
     smooth_ms: float = 50.0,
 ) -> Tuple[float, Dict[str, Any]]:
+    """Frequency from the median interval between prominent peaks of the smoothed rate."""
     t = np.asarray(t, dtype=float)
     f = np.asarray(f, dtype=float)
     info: Dict[str, Any] = {"method": "time_peaks", "n_peaks": 0}
@@ -713,7 +752,9 @@ def estimate_freq_from_time_peaks(
 
     freq = float(1.0 / np.median(periods))
     info["periods"] = periods.tolist()
-    info["prominence_mean"] = float(np.mean(props["prominences"])) if "prominences" in props and len(props["prominences"]) else 0.0
+    info["prominence_mean"] = (
+        float(np.mean(props["prominences"])) if "prominences" in props and len(props["prominences"]) else 0.0
+    )
     return freq, info
 
 
@@ -725,6 +766,7 @@ def estimate_freq_from_autocorr(
     fmax: float,
     smooth_ms: float = 50.0,
 ) -> Tuple[float, Dict[str, Any]]:
+    """Frequency from the highest autocorrelation peak within [1/fmax, 1/fmin]."""
     t = np.asarray(t, dtype=float)
     f = np.asarray(f, dtype=float)
     info: Dict[str, Any] = {"method": "acf", "acf_peak": 0.0}
@@ -745,7 +787,7 @@ def estimate_freq_from_autocorr(
     x = x / sx
 
     acf = np.correlate(x, x, mode="full")
-    acf = acf[acf.size // 2:]
+    acf = acf[acf.size // 2 :]
     if acf[0] <= 0.0:
         return np.nan, info
     acf = acf / acf[0]
@@ -755,7 +797,7 @@ def estimate_freq_from_autocorr(
     if lag_max <= lag_min + 1:
         return np.nan, info
 
-    seg = acf[lag_min:lag_max + 1]
+    seg = acf[lag_min : lag_max + 1]
     if seg.size < 3:
         return np.nan, info
 
@@ -783,6 +825,7 @@ def estimate_freq_from_psd(
     fmin: float,
     fmax: float,
 ) -> Tuple[float, Dict[str, Any]]:
+    """Dominant frequency of the Welch power spectrum in [fmin, fmax], with SNR and Q."""
     t = np.asarray(t, dtype=float)
     f = np.asarray(f, dtype=float)
     info: Dict[str, Any] = {"method": "psd", "snr_db": np.nan, "Q": np.nan}
@@ -854,9 +897,11 @@ def estimate_freq_from_psd(
 
 
 def detect_oscillation_and_freq(t, f, cfg):
-    """
-    周波数推定はできるだけ返す。
-    ただし hit 判定には使わない。
+    """Estimate the oscillation frequency of a population-rate trace.
+
+    Peak timing is used first, then the autocorrelation, then the power spectrum.
+    The frequency is reported whenever it can be estimated; it is not used for the hit
+    decision.
     """
     t = np.asarray(t, dtype=float)
     f = np.asarray(f, dtype=float)
@@ -889,15 +934,9 @@ def detect_oscillation_and_freq(t, f, cfg):
     fmin = float(cfg["fmin"])
     fmax = float(cfg["fmax"])
 
-    f_time, info_time = estimate_freq_from_time_peaks(
-        tt, ff_s, fmin=fmin, fmax=fmax, smooth_ms=smooth_ms
-    )
-    f_acf, info_acf = estimate_freq_from_autocorr(
-        tt, ff_s, fmin=fmin, fmax=fmax, smooth_ms=smooth_ms
-    )
-    f_psd, info_psd = estimate_freq_from_psd(
-        tt, ff_s, fmin=fmin, fmax=fmax
-    )
+    f_time, info_time = estimate_freq_from_time_peaks(tt, ff_s, fmin=fmin, fmax=fmax, smooth_ms=smooth_ms)
+    f_acf, info_acf = estimate_freq_from_autocorr(tt, ff_s, fmin=fmin, fmax=fmax, smooth_ms=smooth_ms)
+    f_psd, info_psd = estimate_freq_from_psd(tt, ff_s, fmin=fmin, fmax=fmax)
 
     freq = np.nan
     method = "none"
@@ -945,78 +984,9 @@ def detect_oscillation_and_freq(t, f, cfg):
     return bool(is_osc), (float(freq) if np.isfinite(freq) else np.nan), info
 
 
-def get_detection_config(profile: str):
-    if profile == "very_strict":
-        return dict(
-            last_seconds=12.0,
-            min_peaks=10,
-            amp_thr_abs=4.0,
-            amp_thr_rel=0.35,
-            snr_db_thr=15.0,
-            cv_p2p_thr=0.25,
-            fmin=1.0, fmax=80.0,
-            q_min=3.0,
-            acf_peak_thr=0.20,
-            smooth_ms=50.0,
-        )
-    if profile == "strict":
-        return dict(
-            last_seconds=10.0,
-            min_peaks=3,
-            amp_thr_abs=0.5,
-            amp_thr_rel=0.10,
-            snr_db_thr=5.0,
-            cv_p2p_thr=0.10,
-            fmin=0.005, fmax=20.0,
-            q_min=1.0,
-            acf_peak_thr=0.10,
-            smooth_ms=50.0,
-        )
-    if profile == "loose":
-        return dict(
-            last_seconds=10.0,
-            min_peaks=2,
-            amp_thr_abs=0.25,
-            amp_thr_rel=0.04,
-            snr_db_thr=-2.0,
-            cv_p2p_thr=0.60,
-            fmin=0.1, fmax=80.0,
-            q_min=0.4,
-            acf_peak_thr=0.05,
-            smooth_ms=50.0,
-        )
-    if profile == "very_loose":
-        return dict(
-            last_seconds=10.0,
-            min_peaks=2,
-            amp_thr_abs=0.10,
-            amp_thr_rel=0.02,
-            snr_db_thr=-8.0,
-            cv_p2p_thr=1.20,
-            fmin=0.1, fmax=80.0,
-            q_min=0.0,
-            acf_peak_thr=0.03,
-            smooth_ms=50.0,
-        )
-    return dict(
-        last_seconds=8.0,
-        min_peaks=6,
-        amp_thr_abs=1.5,
-        amp_thr_rel=0.15,
-        snr_db_thr=6.0,
-        cv_p2p_thr=0.45,
-        fmin=0.5, fmax=80.0,
-        q_min=2.0,
-        acf_peak_thr=0.08,
-        smooth_ms=50.0,
-    )
-
-
 # ============================================================
-# hit 判定（CV0 + sync_corr）
-# ※ Oscillation frequency は使わない
+# Hit decision (CV/CV0 and sync_corr; the oscillation frequency is not used)
 # ============================================================
-
 def find_decreasing_segment_with_dynamic_thresholds(
     sweep_list: List[float],
     cv_list: List[float],
@@ -1025,15 +995,13 @@ def find_decreasing_segment_with_dynamic_thresholds(
     lo_hit_list: List[bool],
     decrease_eps: float = 0.01,
 ) -> Optional[Dict[str, Any]]:
-    """
-    添付コードと同じ同期→脱同期判定。
+    """Find the synchronous-to-desynchronous segment with the largest CV drop.
 
-    条件:
-    - 連続した alpha_AIS インデックス区間 [i..j], j>=i+1
-    - cv が単調減少: cv[k+1] <= cv[k] - decrease_eps
-    - 区間内に hi_hit=True が少なくとも1つ
-    - 区間内に lo_hit=True が少なくとも1つ
-    - 区間内の点は valid=True
+    Requirements for a segment [i..j] of consecutive sweep indices (j >= i + 1):
+    - all points are valid,
+    - CV decreases at every step: cv[k+1] <= cv[k] - decrease_eps,
+    - it contains at least one hi_hit (synchronous) point and, at a larger sweep
+      value, a lo_hit (desynchronous) point.
     """
     n = len(sweep_list)
     best = None
@@ -1051,8 +1019,8 @@ def find_decreasing_segment_with_dynamic_thresholds(
             j += 1
 
             if j - i + 1 >= 2:
-                seg_hi = hi_hit_list[i:j + 1]
-                seg_lo = lo_hit_list[i:j + 1]
+                seg_hi = hi_hit_list[i : j + 1]
+                seg_lo = lo_hit_list[i : j + 1]
                 if any(seg_hi) and any(seg_lo):
                     drop = float(cv_list[i] - cv_list[j])
                     if drop > best_drop:
@@ -1068,7 +1036,7 @@ def find_decreasing_segment_with_dynamic_thresholds(
                         if desync_rel is None:
                             desync_rel = rel_lo[-1]
 
-                        # sweep方向で同期点→脱同期点になっていることを明示的に要求
+                        # The synchronous point must precede the desynchronous point
                         if desync_rel <= sync_rel:
                             continue
 
@@ -1079,21 +1047,14 @@ def find_decreasing_segment_with_dynamic_thresholds(
                             "sync_idx": i + sync_rel,
                             "desync_idx": i + desync_rel,
                             "drop": drop,
-                            "max_cv": float(np.nanmax(cv_list[i:j + 1])),
-                            "min_cv": float(np.nanmin(cv_list[i:j + 1])),
+                            "max_cv": float(np.nanmax(cv_list[i : j + 1])),
+                            "min_cv": float(np.nanmin(cv_list[i : j + 1])),
                         }
     return best
 
 
-def find_sync_to_desync_transition(
-    cc_df: pd.DataFrame,
-    hit_cfg: HitCriterion,
-) -> Dict[str, Any]:
-    """
-    alpha_AIS を上げたときの同期→脱同期遷移を、
-    CV と sync_corr の両方で判定する。
-    osc, osc_freq は判定に使わない。
-    """
+def find_sync_to_desync_transition(cc_df: pd.DataFrame, hit_cfg: HitCriterion) -> Dict[str, Any]:
+    """Synchronous-to-desynchronous transition with increasing alpha_AIS (CV and sync_corr)."""
     cv_vals = cc_df[hit_cfg.indicator].to_numpy(dtype=float).tolist()
 
     valid = (
@@ -1145,11 +1106,8 @@ def find_sync_to_desync_transition(
     return out
 
 
-def summarize_hit_row(
-    cond: Cond,
-    cc_df: pd.DataFrame,
-    trans: Dict[str, Any],
-) -> Dict[str, Any]:
+def summarize_hit_row(cond: Cond, cc_df: pd.DataFrame, trans: Dict[str, Any]) -> Dict[str, Any]:
+    """One summary row: parameters plus the metrics at the synchronous/desynchronous points."""
     sync_idx = int(trans["sync_idx"])
     desync_idx = int(trans["desync_idx"])
 
@@ -1165,9 +1123,7 @@ def summarize_hit_row(
         "DeltaT_AIS": DeltaT_AIS,
         "seg_start_idx": int(trans.get("start_idx", -1)),
         "seg_end_idx": int(trans.get("end_idx", -1)),
-        "cv_drop": float(trans.get("drop", np.nan))
-        if np.isfinite(trans.get("drop", np.nan))
-        else np.nan,
+        "cv_drop": float(trans.get("drop", np.nan)) if np.isfinite(trans.get("drop", np.nan)) else np.nan,
     }
 
     metric_cols = {
@@ -1207,75 +1163,75 @@ def summarize_hit_row(
     return base
 
 
-# ============================================================
-# 1 条件の実行
-# ============================================================
+def _sync_cfg_dict() -> Dict[str, Any]:
+    return {
+        "SYNC_BIN_MS": SYNC_BIN_MS,
+        "SYNC_BINARY": SYNC_BINARY,
+        "SYNC_ON_POPULATION": SYNC_ON_POPULATION,
+    }
 
-def run_one_condition(cond: Cond):
+
+def _ais_eif_cfg_dict() -> Dict[str, Any]:
+    return {
+        "VT_AIS": VT_AIS,
+        "DeltaT_AIS": DeltaT_AIS,
+        "Vspike_cutoff": Vspike_cutoff,
+        "ALPHA_AIS_VALUES": ALPHA_AIS_VALUES,
+        "COMMON_NOISE_ACROSS_AIS": COMMON_NOISE_ACROSS_AIS,
+    }
+
+
+# ============================================================
+# One parameter set: simulate all alpha_AIS values and evaluate
+# ============================================================
+def run_one_condition(cond: Cond, ctx: RunContext) -> Dict[str, Any]:
     prefix = _sample_prefix(cond)
 
-    out_csv = CSV_DIR / f"{prefix}_cc.csv"
-    out_pdf = PDF_DIR / f"{prefix}_raster.pdf"
-    out_meta = CSV_DIR / f"{prefix}_meta.json"
+    out_csv = ctx.csv_dir / f"{prefix}_cc.csv"
+    out_pdf = ctx.pdf_dir / f"{prefix}_raster.pdf"
+    out_meta = ctx.csv_dir / f"{prefix}_meta.json"
 
     tmp_csv = out_csv.with_suffix(out_csv.suffix + ".tmp")
     tmp_pdf = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
     tmp_meta = out_meta.with_suffix(out_meta.suffix + ".tmp")
 
-    if (not RS_CFG.overwrite) and out_csv.exists() and out_pdf.exists() and out_meta.exists():
+    if (not ctx.overwrite) and out_csv.exists() and out_pdf.exists() and out_meta.exists():
         with open(out_meta, "r", encoding="utf-8") as f:
             meta = json.load(f)
         meta["status"] = "skip"
         return meta
 
     try:
-        cond_seed = _seed_from_cond(cond)
-        rng_net = np.random.default_rng(3)  # 全条件でネットワーク結線を固定
+        cond_seed = _seed_from_cond(cond, ctx.seed)
+        rng_net = np.random.default_rng(NETWORK_SEED)  # identical connectivity for all parameter sets
 
-        # 再帰結合（全て興奮性）
-        W = (rng_net.random((N, N)) < p_conn)
+        # Recurrent connectivity (all excitatory); W[post, pre]
+        W = rng_net.random((N, N)) < p_conn
         np.fill_diagonal(W, False)
-        posts_of = [np.flatnonzero(W[:, j]) for j in range(N)]  # rows=post, cols=pre
+        posts_of = [np.flatnonzero(W[:, j]) for j in range(N)]
 
         g_E_eff = float(cond.g_E_base) * (N0 - 1) / max(1, (N - 1))
 
-        # 背景 conductance の平均・分散
+        # Mean and SD of the background conductances
         mu_base = float(cond.bg_mu) * (N0 - 1) / max(1, (N - 1))
         std_base = float(cond.bg_std) * (N0 - 1) / max(1, (N - 1))
 
-        profile = "very_loose"
-        osc_cfg = get_detection_config(profile)
+        # Background OU constants
+        alpha_ge = np.float32(np.exp(-dt / float(BG_OU_CFG.tau_ge_ms)))
+        alpha_gi = np.float32(np.exp(-dt / float(BG_OU_CFG.tau_gi_ms)))
+        sqrt_one_minus_a2_ge = np.float32(np.sqrt(max(0.0, 1.0 - float(alpha_ge) ** 2)))
+        sqrt_one_minus_a2_gi = np.float32(np.sqrt(max(0.0, 1.0 - float(alpha_gi) ** 2)))
 
-        # 背景OUの前計算
-        bg_enabled = bool(BG_OU_CFG.enabled)
-        if bg_enabled:
-            tau_ge = float(BG_OU_CFG.tau_ge_ms)
-            tau_gi = float(BG_OU_CFG.tau_gi_ms)
-            alpha_ge = np.float32(np.exp(-dt / tau_ge))
-            alpha_gi = np.float32(np.exp(-dt / tau_gi))
+        mu_ge = np.full(N, BG_EXC_SCALE * mu_base, dtype=np.float32)
+        std_ge = np.full(N, BG_EXC_SCALE * std_base, dtype=np.float32)
+        mu_gi = np.full(N, BG_INH_SCALE * mu_base, dtype=np.float32)
+        std_gi = np.full(N, BG_INH_SCALE * std_base, dtype=np.float32)
 
-            sqrt_one_minus_a2_ge = np.float32(np.sqrt(max(0.0, 1.0 - float(alpha_ge) ** 2)))
-            sqrt_one_minus_a2_gi = np.float32(np.sqrt(max(0.0, 1.0 - float(alpha_gi) ** 2)))
+        step_ge = std_ge * sqrt_one_minus_a2_ge
+        step_gi = std_gi * sqrt_one_minus_a2_gi
 
-            mu_ge = np.full(N, BG_EXC_SCALE * mu_base, dtype=np.float32)
-            std_ge = np.full(N, BG_EXC_SCALE * std_base, dtype=np.float32)
-            mu_gi = np.full(N, BG_INH_SCALE * mu_base, dtype=np.float32)
-            std_gi = np.full(N, BG_INH_SCALE * std_base, dtype=np.float32)
-
-            step_ge = std_ge * sqrt_one_minus_a2_ge
-            step_gi = std_gi * sqrt_one_minus_a2_gi
-
-            rho_ge = float(np.clip(BG_OU_CFG.rho_shared_ge, 0.0, 1.0))
-            rho_gi = float(np.clip(BG_OU_CFG.rho_shared_gi, 0.0, 1.0))
-            sqrt_rho_ge = np.float32(np.sqrt(rho_ge))
-            sqrt_1mrho_ge = np.float32(np.sqrt(1.0 - rho_ge))
-            sqrt_rho_gi = np.float32(np.sqrt(rho_gi))
-            sqrt_1mrho_gi = np.float32(np.sqrt(1.0 - rho_gi))
-
-            clip_nonneg = bool(BG_OU_CFG.clip_nonnegative)
-            init_stationary = bool(BG_OU_CFG.init_from_stationary)
-            ErevE_f32 = np.float32(Erev_E)
-            ErevI_f32 = np.float32(Erev_I_bg)
+        ErevE_f32 = np.float32(Erev_E)
+        ErevI_f32 = np.float32(Erev_I_bg)
 
         cv_li = []
         rate_li = []
@@ -1302,18 +1258,15 @@ def run_one_condition(cond: Cond):
 
         with PdfPages(tmp_pdf) as pdf:
             for alpha_idx, alpha_AIS in enumerate(ALPHA_AIS_VALUES):
-                # AIS sweep間でnoiseを揃える common-random-number mode
+                # Common random numbers: the same noise stream for every alpha_AIS value
                 if COMMON_NOISE_ACROSS_AIS:
                     rng = np.random.default_rng(cond_seed)
                 else:
-                    rng = np.random.default_rng(
-                        (cond_seed + 2654435761 * (alpha_idx + 1)) & 0xFFFFFFFF
-                    )
+                    rng = np.random.default_rng((cond_seed + 2654435761 * (alpha_idx + 1)) & 0xFFFFFFFF)
 
                 USE_E = float(cond.U_E)
                 USE_col = np.full(N, USE_E, dtype=np.float32)
                 tau_rec_col = np.full(N, cond.tau_rec_E, dtype=np.float32)
-                tau_fac_col = np.full(N, tau_fac_E, dtype=np.float32)
                 tau_s_col = np.full(N, tau_s_E, dtype=np.float32)
                 g_col = np.full(N, g_E_eff, dtype=np.float32)
                 Erev_col = np.full(N, Erev_E, dtype=np.float32)
@@ -1322,7 +1275,8 @@ def run_one_condition(cond: Cond):
                 refrac_count = np.zeros(N, dtype=np.int32)
                 refrac_steps = int(round(refrac_ms / dt))
 
-                # rows=post, cols=pre
+                # Synaptic state matrices: rows = post, columns = pre.
+                # Without facilitation the utilization u stays equal to U.
                 r = np.ones((N, N), dtype=np.float32)
                 u = np.broadcast_to(USE_col[None, :], (N, N)).copy()
                 s = np.zeros((N, N), dtype=np.float32)
@@ -1335,35 +1289,21 @@ def run_one_condition(cond: Cond):
                 dt_over_tau_rec = (dt / tau_rec_col).astype(np.float32)
                 dt_over_tau_s = (dt / tau_s_col).astype(np.float32)
 
-                has_fac = bool(np.any(tau_fac_col > 0))
-                if has_fac:
-                    dt_over_tau_fac = np.zeros_like(tau_fac_col, dtype=np.float32)
-                    m_fac = tau_fac_col > 0
-                    dt_over_tau_fac[m_fac] = (dt / tau_fac_col[m_fac]).astype(np.float32)
-
-                if bg_enabled:
-                    if init_stationary:
-                        gE_bg = mu_ge + std_ge * rng.standard_normal(N).astype(np.float32)
-                        gI_bg = mu_gi + std_gi * rng.standard_normal(N).astype(np.float32)
-                    else:
-                        gE_bg = mu_ge.copy()
-                        gI_bg = mu_gi.copy()
-
-                    if clip_nonneg:
-                        gE_bg = np.maximum(gE_bg, 0.0)
-                        gI_bg = np.maximum(gI_bg, 0.0)
+                # Background conductances start from their stationary distribution
+                gE_bg = mu_ge + std_ge * rng.standard_normal(N).astype(np.float32)
+                gI_bg = mu_gi + std_gi * rng.standard_normal(N).astype(np.float32)
+                gE_bg = np.maximum(gE_bg, 0.0)
+                gI_bg = np.maximum(gI_bg, 0.0)
 
                 for t in range(1, T_steps):
-                    # STP 連続更新
+                    # Continuous short-term depression dynamics
                     r += (1.0 - r) * dt_over_tau_rec[None, :]
-                    if has_fac:
-                        u += (USE_col[None, :] - u) * dt_over_tau_fac[None, :]
                     s -= s * dt_over_tau_s[None, :]
 
-                    # 外部 Poisson
-                    ext_spike = (rng.random(N) < p_ext)
+                    # External Poisson input
+                    ext_spike = rng.random(N) < p_ext
 
-                    # 1dt 遅延で到着するネットワーク内 presyn spike
+                    # Recurrent spikes of the previous step arrive with a one-step delay
                     pres = np.flatnonzero(spiked_prev)
                     for j in pres:
                         posts = posts_of[j]
@@ -1372,56 +1312,34 @@ def run_one_condition(cond: Cond):
 
                         u_minus = u[posts, j]
                         r_minus = r[posts, j]
-
-                        if STOCHASTIC_RELEASE:
-                            k = rng.binomial(N_RELEASE_SITES, np.clip(u_minus, 0.0, 1.0))
-                            release_amount = k.astype(np.float32) * np.float32(QUANTAL_ALPHA)
-                        else:
-                            release_amount = u_minus * r_minus
+                        release_amount = u_minus * r_minus  # deterministic release
 
                         s[posts, j] += release_amount
                         r[posts, j] = r_minus * (1.0 - u_minus)
-
-                        if tau_fac_col[j] > 0.0:
-                            u[posts, j] = u_minus + USE_col[j] * (1.0 - u_minus)
 
                     gs = s * g_col[None, :]
                     sum_gs = gs.sum(axis=1)
                     sum_gsE = (gs * Erev_col[None, :]).sum(axis=1)
                     Isyn = sum_gsE - V * sum_gs
 
-                    # 外部 Poisson は興奮性 conductance として注入
+                    # External Poisson spikes are injected as an excitatory conductance
                     if np.any(ext_spike):
                         release_ext = 0.5 * float(USE_E)
                         Isyn += (g_E_eff * release_ext) * (Erev_E - V) * ext_spike.astype(np.float32)
 
-                    # 背景OU conductance
-                    if bg_enabled:
-                        z = rng.standard_normal(N).astype(np.float32)
-                        if BG_OU_CFG.rho_shared_ge > 0.0:
-                            z_shared = np.float32(rng.standard_normal())
-                            z = sqrt_1mrho_ge * z + sqrt_rho_ge * z_shared
-                        gE_bg = mu_ge + alpha_ge * (gE_bg - mu_ge) + step_ge * z
-                        if clip_nonneg:
-                            gE_bg = np.maximum(gE_bg, 0.0)
+                    # Background OU conductances (excitatory, then inhibitory)
+                    z = rng.standard_normal(N).astype(np.float32)
+                    gE_bg = mu_ge + alpha_ge * (gE_bg - mu_ge) + step_ge * z
+                    gE_bg = np.maximum(gE_bg, 0.0)
 
-                        z = rng.standard_normal(N).astype(np.float32)
-                        if BG_OU_CFG.rho_shared_gi > 0.0:
-                            z_shared = np.float32(rng.standard_normal())
-                            z = sqrt_1mrho_gi * z + sqrt_rho_gi * z_shared
-                        gI_bg = mu_gi + alpha_gi * (gI_bg - mu_gi) + step_gi * z
-                        if clip_nonneg:
-                            gI_bg = np.maximum(gI_bg, 0.0)
+                    z = rng.standard_normal(N).astype(np.float32)
+                    gI_bg = mu_gi + alpha_gi * (gI_bg - mu_gi) + step_gi * z
+                    gI_bg = np.maximum(gI_bg, 0.0)
 
-                        Isyn += gE_bg * (ErevE_f32 - V) + gI_bg * (ErevI_f32 - V)
+                    Isyn += gE_bg * (ErevE_f32 - V) + gI_bg * (ErevI_f32 - V)
 
-                    # ----------------------------------------------------
-                    # effective AIS-EIF spike initiation
-                    #
-                    # dV/dt = (EL-V)/tau_m + Isyn
-                    #          + alpha_AIS*(DeltaT_AIS/tau_m)
-                    #            * exp((V-VT_AIS)/DeltaT_AIS)
-                    # ----------------------------------------------------
+                    # Effective AIS-EIF spike initiation:
+                    # dV/dt = (EL-V)/tau_m + Isyn + alpha_AIS*(DeltaT_AIS/tau_m)*exp((V-VT_AIS)/DeltaT_AIS)
                     exp_arg = np.clip(
                         (V - np.float32(VT_AIS)) / np.float32(DeltaT_AIS),
                         EIF_EXP_CLIP_MIN,
@@ -1434,7 +1352,7 @@ def run_one_condition(cond: Cond):
                     )
 
                     dV = ((EL - V) / tau_m + Isyn + I_AIS) * dt
-                    active = (refrac_count == 0)
+                    active = refrac_count == 0
 
                     V[active] += dV[active]
                     V[~active] = Vreset
@@ -1464,7 +1382,7 @@ def run_one_condition(cond: Cond):
 
                 spts = spike_times_to_binary(spike_times, T_ms=T_ms, dt_ms=dt).astype(np.uint8)
 
-                # CV / rate / CV0（評価窓 t_start_ms:t_end_ms, cv_w=50ms, moving=50ms）
+                # CV, rate and CV0 (window t_start_ms..t_end_ms, cv_w = 50 ms, step 50 ms)
                 cv_pop, rate_hz = evaluate_population_cv_from_spts(
                     spts,
                     N_sel=N,
@@ -1481,14 +1399,8 @@ def run_one_condition(cond: Cond):
 
                 ratio = cv_pop / cv0 if np.isfinite(cv_pop) and np.isfinite(cv0) and cv0 > 0.0 else np.nan
 
-                # sync_corr（評価窓 t_start_ms:t_end_ms, 5ms binary bin）
-                if SYNC_ON_POPULATION.upper() == "E":
-                    sync_neurons = np.arange(N, dtype=int)
-                elif SYNC_ON_POPULATION.upper() == "ALL":
-                    sync_neurons = np.arange(N, dtype=int)
-                else:
-                    raise ValueError("SYNC_ON_POPULATION must be 'E' or 'ALL'")
-
+                # sync_corr (window t_start_ms..t_end_ms, binary 5-ms bins, all neurons)
+                sync_neurons = np.arange(N, dtype=int)
                 Xsync, _, _ = build_binned_spike_matrix(
                     spk_times=spike_times,
                     neuron_indices=sync_neurons,
@@ -1499,23 +1411,12 @@ def run_one_condition(cond: Cond):
                 )
                 sync_corr, n_valid_sync = mean_pairwise_zero_lag_corr(Xsync)
 
-                # sync_corr 単独判定
                 sync_hi_hit = bool(np.isfinite(sync_corr) and (sync_corr >= HIT_CFG.sync_corr_hi))
                 sync_lo_hit = bool(np.isfinite(sync_corr) and (sync_corr <= HIT_CFG.sync_corr_lo))
 
-                # 最終判定: CV と sync_corr の両方を満たす
-                hi_hit = bool(
-                    np.isfinite(cv_pop)
-                    and np.isfinite(hi_thr)
-                    and (cv_pop >= hi_thr)
-                    and sync_hi_hit
-                )
-                lo_hit = bool(
-                    np.isfinite(cv_pop)
-                    and np.isfinite(lo_thr)
-                    and (cv_pop <= lo_thr)
-                    and sync_lo_hit
-                )
+                # Synchronous / desynchronous: both the CV and the sync_corr criterion
+                hi_hit = bool(np.isfinite(cv_pop) and np.isfinite(hi_thr) and (cv_pop >= hi_thr) and sync_hi_hit)
+                lo_hit = bool(np.isfinite(cv_pop) and np.isfinite(lo_thr) and (cv_pop <= lo_thr) and sync_lo_hit)
 
                 valid = bool(
                     np.isfinite(cv_pop)
@@ -1559,7 +1460,7 @@ def run_one_condition(cond: Cond):
                 )
                 max_freqs.append(maxA)
 
-                # oscillation frequency は計算するが、hit 判定には使わない
+                # Oscillation frequency (recorded, not used for the hit decision)
                 t_rate, rate_hz_trace = population_rate_hz_from_spts(
                     spts,
                     Nn=N,
@@ -1567,7 +1468,7 @@ def run_one_condition(cond: Cond):
                     bin_ms=5.0,
                     smooth_ms=0.0,
                 )
-                is_osc, f_osc, _osc_info = detect_oscillation_and_freq(t_rate, rate_hz_trace, osc_cfg)
+                is_osc, f_osc, _osc_info = detect_oscillation_and_freq(t_rate, rate_hz_trace, OSC_DETECTION_CFG)
                 is_osc_li.append(bool(is_osc))
                 f_osc_li.append(float(f_osc) if np.isfinite(f_osc) else np.nan)
 
@@ -1581,19 +1482,16 @@ def run_one_condition(cond: Cond):
                 "max_freq/100ms": np.asarray(max_freqs, dtype=float),
                 "mean_burst_duration": np.asarray(m_burst_dur_li, dtype=float),
                 "mean_burst_freq": np.asarray(m_burst_freq_li, dtype=float),
-
                 "cv": np.asarray(cv_li, dtype=float),
                 "rate_hz": np.asarray(rate_li, dtype=float),
                 "cv0": np.asarray(cv0_li, dtype=float),
                 "cv_hi_thr": np.asarray(cv_hi_thr_li, dtype=float),
                 "cv_lo_thr": np.asarray(cv_lo_thr_li, dtype=float),
                 "cv_ratio": np.asarray(cv_ratio_li, dtype=float),
-
                 "sync_corr": np.asarray(sync_corr_li, dtype=float),
                 "sync_n_valid": np.asarray(sync_n_valid_li, dtype=int),
                 "sync_hi_hit": np.asarray(sync_hi_hit_li, dtype=np.uint8),
                 "sync_lo_hit": np.asarray(sync_lo_hit_li, dtype=np.uint8),
-
                 "hi_hit": np.asarray(hi_hit_li, dtype=np.uint8),
                 "lo_hit": np.asarray(lo_hit_li, dtype=np.uint8),
                 "valid": np.asarray(valid_li, dtype=np.uint8),
@@ -1614,9 +1512,7 @@ def run_one_condition(cond: Cond):
             "sync_idx": int(trans["sync_idx"]),
             "desync_idx": int(trans["desync_idx"]),
             "sync_alpha_AIS": (
-                None
-                if not np.isfinite(hit_row.get("sync_alpha_AIS", np.nan))
-                else float(hit_row["sync_alpha_AIS"])
+                None if not np.isfinite(hit_row.get("sync_alpha_AIS", np.nan)) else float(hit_row["sync_alpha_AIS"])
             ),
             "desync_alpha_AIS": (
                 None
@@ -1626,18 +1522,8 @@ def run_one_condition(cond: Cond):
             "transition": trans,
             "hit_row": hit_row,
             "hit_cfg": asdict(HIT_CFG),
-            "sync_cfg": {
-                "SYNC_BIN_MS": SYNC_BIN_MS,
-                "SYNC_BINARY": SYNC_BINARY,
-                "SYNC_ON_POPULATION": SYNC_ON_POPULATION,
-            },
-            "ais_eif_cfg": {
-                "VT_AIS": VT_AIS,
-                "DeltaT_AIS": DeltaT_AIS,
-                "Vspike_cutoff": Vspike_cutoff,
-                "ALPHA_AIS_VALUES": ALPHA_AIS_VALUES,
-                "COMMON_NOISE_ACROSS_AIS": COMMON_NOISE_ACROSS_AIS,
-            },
+            "sync_cfg": _sync_cfg_dict(),
+            "ais_eif_cfg": _ais_eif_cfg_dict(),
         }
         with open(tmp_meta, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -1647,7 +1533,7 @@ def run_one_condition(cond: Cond):
         os.replace(tmp_meta, out_meta)
 
         if trans["hit"]:
-            hit_subdir = HIT_DIR / f"sample{cond.sample_id:06d}"
+            hit_subdir = ctx.hit_dir / f"sample{cond.sample_id:06d}"
             hit_subdir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(out_csv, hit_subdir / out_csv.name)
             shutil.copy2(out_pdf, hit_subdir / out_pdf.name)
@@ -1658,18 +1544,8 @@ def run_one_condition(cond: Cond):
                         "transition": trans,
                         "hit_row": hit_row,
                         "hit_cfg": asdict(HIT_CFG),
-                        "sync_cfg": {
-                            "SYNC_BIN_MS": SYNC_BIN_MS,
-                            "SYNC_BINARY": SYNC_BINARY,
-                            "SYNC_ON_POPULATION": SYNC_ON_POPULATION,
-                        },
-                        "ais_eif_cfg": {
-                            "VT_AIS": VT_AIS,
-                            "DeltaT_AIS": DeltaT_AIS,
-                            "Vspike_cutoff": Vspike_cutoff,
-                            "ALPHA_AIS_VALUES": ALPHA_AIS_VALUES,
-                            "COMMON_NOISE_ACROSS_AIS": COMMON_NOISE_ACROSS_AIS,
-                        },
+                        "sync_cfg": _sync_cfg_dict(),
+                        "ais_eif_cfg": _ais_eif_cfg_dict(),
                     },
                     f,
                     ensure_ascii=False,
@@ -1705,59 +1581,44 @@ def run_one_condition(cond: Cond):
 
 
 # ============================================================
-# main
+# Main
 # ============================================================
+HIT_SUMMARY_COLUMNS = [
+    "sample_id", "gE", "tau_rec_E", "U_E", "Erate",
+    "bg_mu", "bg_std", "VT_AIS", "DeltaT_AIS",
+    "seg_start_idx", "seg_end_idx", "cv_drop",
+    "sync_alpha_AIS", "desync_alpha_AIS",
+    "sync_osc_freq", "desync_osc_freq",
+    "sync_mean_freq", "desync_mean_freq",
+    "sync_rate_hz", "desync_rate_hz",
+    "sync_cv0", "desync_cv0",
+    "sync_cv_ratio", "desync_cv_ratio",
+    "sync_hi_thr", "desync_hi_thr",
+    "sync_lo_thr", "desync_lo_thr",
+    "sync_sync_corr", "desync_sync_corr",
+    "sync_max_freq", "desync_max_freq",
+    "sync_m_burst_dur", "desync_m_burst_dur",
+    "sync_m_burst_freq", "desync_m_burst_freq",
+    "sync_cv", "desync_cv", "bifur_flag",
+]  # fmt: skip
 
-RS_CFG = RandomSearchConfig(
-    n_samples=300000,
-    master_seed=SEED + 12345,
-    n_proc=15,
-    chunksize=1,
-    start_method="fork",
-    overwrite=True,
-)
+
+def parse_sample_ids(text: Optional[str]) -> Optional[List[int]]:
+    """Parse '580' / '0,1,580' / '0-99,580' into a sorted list of sample ids."""
+    if text is None:
+        return None
+    ids = set()
+    for item in (x.strip() for x in text.split(",") if x.strip()):
+        if "-" in item:
+            a, b = item.split("-", 1)
+            ids.update(range(int(a), int(b) + 1))
+        else:
+            ids.add(int(item))
+    return sorted(ids)
 
 
-def main():
-    pr = ParamRange()
-
-    print(
-        f"[random-search] n_samples={RS_CFG.n_samples}, "
-        f"n_proc={RS_CFG.n_proc}, start_method={RS_CFG.start_method}"
-    )
-    print(
-        f"[hit-cfg] sync_factor={HIT_CFG.sync_factor}, "
-        f"desync_factor={HIT_CFG.desync_factor}, "
-        f"cv_w={cv_w} ms, moving={moving} ms, min_rate_hz={HIT_CFG.min_rate_hz}"
-    )
-    print(
-        f"[hit-cfg] sync_corr_hi={HIT_CFG.sync_corr_hi}, "
-        f"sync_corr_lo={HIT_CFG.sync_corr_lo}, "
-        f"sync_bin_ms={SYNC_BIN_MS} ms, sync_binary={SYNC_BINARY}"
-    )
-    print("[hit-cfg] synchrony/desynchrony decision uses BOTH CV and sync_corr; osc_freq is recorded but not used.")
-    print(f"[network] E-only recurrent EIF+STD network, N={N}, p_conn={p_conn}")
-    print(
-        f"[AIS-EIF] VT_AIS={VT_AIS} mV, DeltaT_AIS={DeltaT_AIS} mV, "
-        f"Vcut={Vspike_cutoff} mV, alpha_sweep={ALPHA_AIS_VALUES}"
-    )
-    print("[STD] U is fixed within each condition and randomly sampled across conditions.")
-
-    conds = sample_random_conditions(RS_CFG, pr)
-
-    results = []
-    ctx = get_context(RS_CFG.start_method)
-    with ctx.Pool(processes=RS_CFG.n_proc, maxtasksperchild=1) as pool:
-        for i, meta in enumerate(pool.imap_unordered(run_one_condition, conds, chunksize=RS_CFG.chunksize), start=1):
-            results.append(meta)
-            if i % 10 == 0:
-                print(
-                    f"[random-search] done={i}/{len(conds)}  "
-                    f"sample={meta.get('sample_id')}  "
-                    f"status={meta.get('status')}  "
-                    f"hit={meta.get('hit')}"
-                )
-
+def write_summaries(results: Sequence[Dict[str, Any]], out_root: Path, suffix: str = "") -> pd.DataFrame:
+    """Write all_samples_summary<suffix>.csv and hits_summary<suffix>.csv."""
     results = sorted(results, key=lambda x: int(x.get("sample_id", -1)))
 
     all_rows = []
@@ -1772,14 +1633,16 @@ def main():
         }
 
         params = meta.get("params", {})
-        row.update({
-            "gE": params.get("g_E_base"),
-            "tau_rec_E": params.get("tau_rec_E"),
-            "U_E": params.get("U_E"),
-            "Erate": params.get("ext_rate"),
-            "bg_mu": params.get("bg_mu"),
-            "bg_std": params.get("bg_std"),
-        })
+        row.update(
+            {
+                "gE": params.get("g_E_base"),
+                "tau_rec_E": params.get("tau_rec_E"),
+                "U_E": params.get("U_E"),
+                "Erate": params.get("ext_rate"),
+                "bg_mu": params.get("bg_mu"),
+                "bg_std": params.get("bg_std"),
+            }
+        )
 
         hit_row = meta.get("hit_row", {})
         if isinstance(hit_row, dict):
@@ -1790,38 +1653,108 @@ def main():
         all_rows.append(row)
 
     all_df = pd.DataFrame(all_rows)
-    all_df.to_csv(OUT_ROOT / "all_samples_summary.csv", index=False)
+    all_df.to_csv(out_root / f"all_samples_summary{suffix}.csv", index=False)
 
     if len(hit_rows) > 0:
         hit_df = pd.DataFrame(hit_rows).sort_values(["sample_id"]).reset_index(drop=True)
     else:
-        hit_df = pd.DataFrame(columns=[
-            "sample_id", "gE", "tau_rec_E", "U_E", "Erate",
-            "bg_mu", "bg_std", "VT_AIS", "DeltaT_AIS",
-            "seg_start_idx", "seg_end_idx", "cv_drop",
-            "sync_alpha_AIS", "desync_alpha_AIS",
-            "sync_osc_freq", "desync_osc_freq",
-            "sync_mean_freq", "desync_mean_freq",
-            "sync_rate_hz", "desync_rate_hz",
-            "sync_cv0", "desync_cv0",
-            "sync_cv_ratio", "desync_cv_ratio",
-            "sync_hi_thr", "desync_hi_thr",
-            "sync_lo_thr", "desync_lo_thr",
-            "sync_sync_corr", "desync_sync_corr",
-            "sync_max_freq", "desync_max_freq",
-            "sync_m_burst_dur", "desync_m_burst_dur",
-            "sync_m_burst_freq", "desync_m_burst_freq",
-            "sync_cv", "desync_cv", "bifur_flag",
-        ])
-    hit_df.to_csv(OUT_ROOT / "hits_summary.csv", index=False)
+        hit_df = pd.DataFrame(columns=HIT_SUMMARY_COLUMNS)
+    hit_df.to_csv(out_root / f"hits_summary{suffix}.csv", index=False)
+    return all_df
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="Random search for alpha_AIS-dependent synchronous-to-desynchronous transitions "
+        "in the E-only AIS-EIF + STD LIF network."
+    )
+    ap.add_argument("seed", type=int, help="Master seed of the search (the published search used 1).")
+    ap.add_argument("--n-samples", type=int, default=300000, help="Number of sampled parameter sets.")
+    ap.add_argument("--n-proc", type=int, default=15, help="Number of worker processes.")
+    ap.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Output root; results go to <out-dir>/seed_<seed>/.",
+    )
+    ap.add_argument(
+        "--sample-ids",
+        type=str,
+        default=None,
+        help="Only simulate these sample ids (e.g. '580' or '0-9,580'). "
+        "All --n-samples parameter sets are still drawn so the ids keep their parameters.",
+    )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip parameter sets whose outputs already exist (default: recompute).",
+    )
+    ap.add_argument("--start-method", default="fork", choices=["fork", "spawn", "forkserver"])
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    out_root = Path(args.out_dir) / f"seed_{args.seed}"
+    ctx = RunContext(
+        seed=int(args.seed),
+        csv_dir=out_root / "csv",
+        pdf_dir=out_root / "pdf",
+        hit_dir=out_root / "hits",
+        overwrite=not args.resume,
+    )
+    for d in (out_root, ctx.csv_dir, ctx.pdf_dir, ctx.hit_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    master_seed = int(args.seed) + 12345
+    print(f"[random-search] seed={args.seed} (master_seed={master_seed}), n_samples={args.n_samples}, "
+          f"n_proc={args.n_proc}, start_method={args.start_method}")
+    print(
+        f"[hit-cfg] sync_factor={HIT_CFG.sync_factor}, desync_factor={HIT_CFG.desync_factor}, "
+        f"cv_w={cv_w} ms, moving={moving} ms, min_rate_hz={HIT_CFG.min_rate_hz}"
+    )
+    print(
+        f"[hit-cfg] sync_corr_hi={HIT_CFG.sync_corr_hi}, sync_corr_lo={HIT_CFG.sync_corr_lo}, "
+        f"sync_bin_ms={SYNC_BIN_MS} ms, sync_binary={SYNC_BINARY}"
+    )
+    print("[hit-cfg] synchronous/desynchronous points require BOTH the CV and the sync_corr criterion; "
+          "osc_freq is recorded but not used.")
+    print(f"[network] E-only recurrent EIF+STD network, N={N}, p_conn={p_conn}")
+    print(f"[AIS-EIF] VT_AIS={VT_AIS} mV, DeltaT_AIS={DeltaT_AIS} mV, Vcut={Vspike_cutoff} mV, "
+          f"alpha_sweep={ALPHA_AIS_VALUES}")
+    print("[STD] U is fixed within each parameter set and randomly sampled across sets.")
+
+    conds = sample_random_conditions(master_seed, int(args.n_samples), ParamRange())
+    sample_ids = parse_sample_ids(args.sample_ids)
+    if sample_ids is not None:
+        bad = [i for i in sample_ids if i < 0 or i >= len(conds)]
+        if bad:
+            raise ValueError(f"sample ids out of range [0, {len(conds) - 1}]: {bad}")
+        conds = [conds[i] for i in sample_ids]
+        print(f"[random-search] simulating {len(conds)} selected parameter set(s): {sample_ids}")
+
+    worker = partial(run_one_condition, ctx=ctx)
+    results = []
+    mp_ctx = get_context(args.start_method)
+    with mp_ctx.Pool(processes=int(args.n_proc), maxtasksperchild=1) as pool:
+        for i, meta in enumerate(pool.imap_unordered(worker, conds, chunksize=1), start=1):
+            results.append(meta)
+            if i % 10 == 0 or len(conds) < 10:
+                print(
+                    f"[random-search] done={i}/{len(conds)}  sample={meta.get('sample_id')}  "
+                    f"status={meta.get('status')}  hit={meta.get('hit')}"
+                )
+
+    suffix = "" if sample_ids is None else "_subset"
+    all_df = write_summaries(results, out_root, suffix=suffix)
 
     n_ok = int(np.sum(all_df["status"] == "ok")) if len(all_df) else 0
     n_hit = int(np.sum(all_df["hit"] == 1)) if len(all_df) else 0
-
     print(f"[random-search] finished. ok={n_ok}, hit={n_hit}, total={len(all_df)}")
-    print(f"[random-search] all summary : {OUT_ROOT / 'all_samples_summary.csv'}")
-    print(f"[random-search] hit summary : {OUT_ROOT / 'hits_summary.csv'}")
-    print(f"[random-search] hit dir     : {HIT_DIR}")
+    print(f"[random-search] all summary : {out_root / f'all_samples_summary{suffix}.csv'}")
+    print(f"[random-search] hit summary : {out_root / f'hits_summary{suffix}.csv'}")
+    print(f"[random-search] hit dir     : {ctx.hit_dir}")
 
 
 if __name__ == "__main__":
